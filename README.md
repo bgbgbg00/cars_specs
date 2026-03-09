@@ -32,3 +32,5 @@ Interactive Formula-1 themed Streamlit dashboard for `cars_clean.csv` with:
 ## Notes
 - Keep `cars_clean.csv` in the same folder as `app.py`.
 - If `xgboost` is unavailable, the app automatically uses a Gradient Boosting fallback.
+- Trained model bundle is persisted at `artifacts/analysis_bundle.joblib` and reused on startup.
+- Use the sidebar button `Retrain Models Now` to force retraining and overwrite the saved bundle.

@@ -1,9 +1,13 @@
 import os
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
+import hashlib
 import warnings
+from datetime import datetime
+from pathlib import Path
 from typing import Dict, List, Tuple
 
+import joblib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -29,6 +33,8 @@ warnings.filterwarnings("ignore")
 RANDOM_STATE = 42
 DATA_PATH = "cars_clean.csv"
 TARGET_COL = "price_usd"
+MODEL_CACHE_DIR = Path("artifacts")
+MODEL_CACHE_FILE = MODEL_CACHE_DIR / "analysis_bundle.joblib"
 THEME_ORANGE = "#fe4102"
 THEME_WHITE = "#f5f5f5"
 THEME_BLACK = "#070707"
@@ -48,6 +54,14 @@ try:
 except Exception:
     HAS_XGBOOST = False
     XGBOOST_BACKEND_NOTE = "fallback: GradientBoostingRegressor"
+
+
+def file_md5(path: str) -> str:
+    md5 = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8192), b""):
+            md5.update(chunk)
+    return md5.hexdigest()
 
 
 # -----------------------------
@@ -663,7 +677,22 @@ def build_single_input_shap(model_artifact: Dict, one_row_df: pd.DataFrame) -> D
 
 
 @st.cache_resource(show_spinner="Training EV and Petrol model sets (Model A: Full, Model B: Winsorized)...")
-def build_analysis_bundle() -> Dict:
+def build_analysis_bundle(force_retrain: bool = False) -> Dict:
+    data_hash = file_md5(DATA_PATH)
+
+    if not force_retrain and MODEL_CACHE_FILE.exists():
+        try:
+            cached_payload = joblib.load(MODEL_CACHE_FILE)
+            cached_meta = cached_payload.get("_meta", {})
+            if cached_meta.get("data_hash") == data_hash:
+                cached_bundle = cached_payload["bundle"]
+                cached_bundle["model_cache_status"] = "loaded_from_disk"
+                cached_bundle["model_cache_path"] = str(MODEL_CACHE_FILE)
+                cached_bundle["model_cache_saved_at"] = cached_meta.get("saved_at")
+                return cached_bundle
+        except Exception:
+            pass
+
     df, brand_tier_map = load_dataset()
 
     numeric_candidates = [
@@ -703,7 +732,7 @@ def build_analysis_bundle() -> Dict:
     results_df = pd.DataFrame(rows_all).sort_values("RMSE", ascending=True).reset_index(drop=True)
 
     if results_df.empty:
-        return {
+        bundle = {
             "df": df,
             "brand_tier_map": brand_tier_map,
             "selected_numeric": selected_numeric,
@@ -715,12 +744,15 @@ def build_analysis_bundle() -> Dict:
             "best_key": None,
             "best_shap": None,
         }
+        bundle["model_cache_status"] = "trained_no_models"
+        bundle["model_cache_path"] = str(MODEL_CACHE_FILE)
+        return bundle
 
     best_row = results_df.iloc[0]
     best_key = (best_row["segment"], best_row["data_version"], best_row["model"])
     best_shap = build_shap_bundle(artifacts_all[best_key])
 
-    return {
+    bundle = {
         "df": df,
         "brand_tier_map": brand_tier_map,
         "selected_numeric": selected_numeric,
@@ -732,6 +764,28 @@ def build_analysis_bundle() -> Dict:
         "best_key": best_key,
         "best_shap": best_shap,
     }
+
+    try:
+        MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        joblib.dump(
+            {
+                "_meta": {
+                    "data_hash": data_hash,
+                    "saved_at": datetime.now().isoformat(timespec="seconds"),
+                    "xgboost_backend": XGBOOST_BACKEND_NOTE,
+                },
+                "bundle": bundle,
+            },
+            MODEL_CACHE_FILE,
+            compress=3,
+        )
+        bundle["model_cache_status"] = "trained_and_saved"
+        bundle["model_cache_path"] = str(MODEL_CACHE_FILE)
+    except Exception:
+        bundle["model_cache_status"] = "trained_not_saved"
+        bundle["model_cache_path"] = str(MODEL_CACHE_FILE)
+
+    return bundle
 
 
 # -----------------------------
@@ -1324,7 +1378,29 @@ def explainability_prediction_tab(bundle: Dict) -> None:
 # -----------------------------
 def main() -> None:
     apply_theme()
-    bundle = build_analysis_bundle()
+
+    with st.sidebar:
+        st.markdown("### Model Cache")
+        st.caption(f"Cache file: `{MODEL_CACHE_FILE}`")
+        force_retrain = st.button("Retrain Models Now")
+        if force_retrain:
+            build_analysis_bundle.clear()
+
+    bundle = build_analysis_bundle(force_retrain=force_retrain)
+
+    with st.sidebar:
+        cache_status = bundle.get("model_cache_status", "")
+        if cache_status == "loaded_from_disk":
+            st.success("Loaded trained models from disk.")
+            saved_at = bundle.get("model_cache_saved_at")
+            if saved_at:
+                st.caption(f"Saved at: {saved_at}")
+        elif cache_status == "trained_and_saved":
+            st.info("Models retrained and saved to disk.")
+        elif cache_status == "trained_not_saved":
+            st.warning("Models retrained, but save to disk failed.")
+        elif cache_status == "trained_no_models":
+            st.warning("No model bundle saved (insufficient data).")
 
     st.markdown(
         """
